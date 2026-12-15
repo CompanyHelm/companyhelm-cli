@@ -12,7 +12,7 @@ type Plan = { publish: boolean; version: string; reason: string };
 export type ReleaseMode = "fast" | "full";
 
 const registry = "https://registry.npmjs.org";
-const releaseModeHelp = "End it with a final paragraph containing exactly `Release-Mode: fast` or `Release-Mode: full`";
+const releaseModeHelp = "Add a line that starts with `Release-Mode: fast` or `Release-Mode: full`";
 
 export function compareVersions(left: string, right: string): number {
   if (!stableVersion.test(left) || !stableVersion.test(right)) {
@@ -71,21 +71,16 @@ export async function publishedVersions(request: typeof fetch = fetch): Promise<
   return Object.keys(document.versions);
 }
 
-// git interpret-trailers is the only trailer parser: only the final trailer paragraph counts.
-export function releaseModeTrailers(message: string): string[] {
-  // GitHub stores PR descriptions with CRLF line endings.
-  const parsed = execFileSync("git", ["interpret-trailers", "--parse"], {
-    input: `${message.replace(/\r\n?/g, "\n").trimEnd()}\n`, encoding: "utf8",
-  });
-  return parsed.split("\n").flatMap((line) => {
-    const match = /^release-mode\s*:(.*)$/i.exec(line);
-    return match ? [match[1].trim()] : [];
-  });
+// The only Release-Mode parser, shared by PR validation (PR body) and publication (commit messages).
+// Any line that starts with `Release-Mode:` counts, wherever it is, so footers GitHub appends on
+// squash merge (`---------`, `Co-authored-by:`) cannot hide it. Mid-line mentions do not count.
+export function releaseModeLines(message: string): string[] {
+  return message.split(/\r\n?|\n/).flatMap((line) => line.startsWith("Release-Mode:") ? [line.slice("Release-Mode:".length).trim()] : []);
 }
 
 export function declaredReleaseMode(message: string, source: string): ReleaseMode {
-  const values = new Set(releaseModeTrailers(message));
-  if (values.size === 0) throw new Error(`${source} has no Release-Mode trailer. ${releaseModeHelp}.`);
+  const values = new Set(releaseModeLines(message));
+  if (values.size === 0) throw new Error(`${source} has no Release-Mode line. ${releaseModeHelp}.`);
   // Untrusted values are never echoed into workflow logs.
   for (const value of values) {
     if (value !== "fast" && value !== "full") throw new Error(`${source} declares an unknown Release-Mode. ${releaseModeHelp}.`);
