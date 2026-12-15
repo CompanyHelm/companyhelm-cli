@@ -6,7 +6,7 @@ import {
   type OAuthCredentials,
   type OAuthLoginCallbacks,
 } from "@mariozechner/pi-ai/oauth";
-import { CompanyHelmCli } from "../src/companyhelm_cli.js";
+import { CompanyHelmCli } from "./cli_module.ts";
 import type { CliIo } from "../src/cli_io_interface.js";
 
 class CapturingCliIo implements CliIo {

@@ -49,21 +49,34 @@ Trusted publisher configuration on npm must match:
 
 Publish options:
 
-1. Increase the stable SemVer `version` in `package.json` (and update the npm lockfile), review the change in a PR, and merge to `main`. Only a version increase requests automatic publication.
-2. Or manually run **Publish npm package** from `main`. Manual publishing retains its explicit application validation and may publish a version prepared earlier.
+1. Increase the stable SemVer `version` in `package.json` (and update the npm lockfile), review the change in a PR, and squash-merge it to `main`. Only a version increase requests automatic publication.
+2. Or manually run **Publish npm package** from `main` with the required `release_mode` input (`fast` or `full`, no default). Manual publishing retains its explicit application validation and may publish a version prepared earlier.
+
+### Release modes
+
+A PR that changes the package version must declare how the release is verified. End its description with a final paragraph that holds only the trailer, after any attribution footer:
+
+```text
+Release-Mode: fast
+```
+
+- `fast` publishes the packed archive after the PR checks pass. Use it for routine releases.
+- `full` first runs the full suite against the exact packed archive: lint, typecheck, the CLI tests loaded from the archive's `dist`, and an install of the archive as consumers do it. A failure publishes nothing. Use it for risky releases such as authentication or credential changes and major dependency upgrades.
+
+There is no default. `Test CLI` fails when a version change has no trailer, an unknown value, or both values; editing the description re-runs it. The publish workflow reads the trailers of every pushed commit that changes the version (squash merge copies the PR description into the commit) and fails before publication on the same errors. If several release commits land together, any `full` wins. `scripts/release.ts` is the only trailer parser (`git interpret-trailers`). After publishing, the workflow confirms npm serves the exact archive bytes for the new version, retrying for up to about five minutes.
 
 | Event | Work |
 | --- | --- |
-| PR opened or updated | `Test CLI`: checks, tests, build, workflow contracts, and version-transition validation |
-| Main push changing `package.json` | Resolve version intent; publish only an increasing, unpublished stable version |
+| PR opened, updated, or description edited | `Test CLI` (under 5 minutes): checks, tests, build, workflow contracts, version-transition validation, and the `Release-Mode` declaration when the version changes |
+| Main push changing `package.json` | Resolve version intent and `Release-Mode`; publish only an increasing, unpublished stable version; confirm it on the registry |
 | Package metadata edit without a version increase | Resolution only; no install, build, or publication |
 | Source, docs, application lockfile, workflow, native version file, or secret-only push | Zero push workflow runs; an open PR still validates |
 | Tag push | Zero workflow runs |
-| Manual publication from main | Resolve current version, validate, and publish if eligible |
+| Manual publication from main | Require `release_mode`, resolve current version, validate, and publish if eligible |
 
 Development changes do not require version bumps. Published versions are immutable: a version already on npm is a no-op, even after unversioned source changes; a new version must exceed every published stable version, independently of npm's mutable `latest` tag. Registry errors fail closed. Do not decrement the package version for rollback; consumers can select an existing published version.
 
-Publication resolves before dependency installation, builds once, and packs once with lifecycle scripts disabled. The build job uploads the archive, dependency-lock inventory, and release metadata (source revision, workflow identity, timestamp, lockfile digest, archive digest). The publishing job checks the exact archive against the build job's SHA-256 output and the reviewed revision, rechecks npm history, then publishes that archive with OIDC provenance. Automatic publication does not repeat the PR application test suite. Publication concurrency is separate from PR cancellation.
+Publication resolves before dependency installation, builds once, and packs once with lifecycle scripts disabled. The build job uploads the archive, dependency-lock inventory, and release metadata (source revision, workflow identity, timestamp, lockfile digest, archive digest). In full mode the build job runs the full suite against that archive before uploading it. The publishing job checks the exact archive against the build job's SHA-256 output and the reviewed revision, rechecks npm history, then publishes that archive with OIDC provenance. Fast-mode publication does not repeat the PR application test suite. Publication concurrency is separate from PR cancellation.
 
 This package owns no deployed runtime, production selection manifest, Terraform, or mobile release. It has no runtime-secret synchronization operation. Secret-only pushes require no manual synchronization and trigger nothing.
 
