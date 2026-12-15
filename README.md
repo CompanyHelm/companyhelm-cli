@@ -54,7 +54,7 @@ Publish options:
 
 ### Release modes
 
-A PR that changes the package version must declare how the release is verified. End its description with a final paragraph that holds only the trailer, after any attribution footer:
+A PR that changes the package version must declare how the release is verified. Put this line anywhere in its description, starting at the beginning of the line:
 
 ```text
 Release-Mode: fast
@@ -63,7 +63,7 @@ Release-Mode: fast
 - `fast` publishes the packed archive after the PR checks pass. Use it for routine releases.
 - `full` first runs the full suite against the exact packed archive: lint, typecheck, the CLI tests loaded from the archive's `dist`, and an install of the archive as consumers do it. A failure publishes nothing. Use it for risky releases such as authentication or credential changes and major dependency upgrades.
 
-There is no default. `Test CLI` fails when a version change has no trailer, an unknown value, or both values; editing the description re-runs it. The publish workflow reads the trailers of every pushed commit that changes the version (squash merge copies the PR description into the commit) and fails before publication on the same errors. If several release commits land together, any `full` wins. `scripts/release.ts` is the only trailer parser (`git interpret-trailers`). After publishing, the workflow confirms npm serves the exact archive bytes for the new version, retrying for up to about five minutes.
+There is no default. Any line that starts with `Release-Mode:` counts, including one followed by footers GitHub appends on squash merge (`---------`, `Co-authored-by:`); a mention in the middle of a line does not. `Test CLI` fails when a version change has no such line, an unknown value, or both values; editing the description re-runs it. The publish workflow reads the message of every pushed commit that changes the version (squash merge copies the PR description into the commit) and fails before publication on the same errors. If several release commits land together, any `full` wins. `scripts/release.ts` is the only `Release-Mode` parser, shared by both checks. After publishing, the workflow confirms npm serves the exact archive bytes for the new version, retrying for up to about five minutes.
 
 | Event | Work |
 | --- | --- |

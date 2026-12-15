@@ -87,22 +87,33 @@ test("transferred archives require exact digest, package identity, and version",
 
 const footer = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
 
-test("Release-Mode is read from the final trailer paragraph, after any attribution footer", () => {
+test("Release-Mode is read from any line that starts with it", () => {
   assert.equal(declaredReleaseMode(`Bump to 1.0.1\n\n${footer}\n\nRelease-Mode: fast`, "PR"), "fast");
   assert.equal(declaredReleaseMode("Bump\r\n\r\nRelease-Mode: full\r\n", "PR"), "full");
-  assert.equal(declaredReleaseMode("Bump\n\nCo-Authored-By: A <a@example.invalid>\nRelease-Mode: full", "PR"), "full");
+  assert.equal(declaredReleaseMode(`Bump\n\n${footer}\nRelease-Mode: fast`, "PR"), "fast");
   assert.equal(declaredReleaseMode("Bump\n\nRelease-Mode: fast\nRelease-Mode: fast", "PR"), "fast");
+});
+
+test("regression: GitHub's squash footer after the Release-Mode line does not hide it", () => {
+  // The shape caltra-dev/caltra#93 produced: PR body, then GitHub's co-author footer.
+  const squash = `ci: bump to 1.0.1 (#93)\n\nBump the version.\n\n${footer}\n\nRelease-Mode: fast\n\n---------\n\n` +
+    "Co-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Someone <someone@example.invalid>\n";
+  assert.equal(declaredReleaseMode(squash, "Release commit"), "fast");
+});
+
+test("regression: a Release-Mode line in the middle of the description counts", () => {
+  assert.equal(declaredReleaseMode("Summary\n\nRelease-Mode: full\n\n## Details\n\nMore text.\n", "PR"), "full");
 });
 
 for (const [kind, message, error] of [
   ["missing", "Bump the version", /no Release-Mode/],
   ["empty", "", /no Release-Mode/],
-  ["mentioned outside the trailers", "Use Release-Mode: fast here.\n\nMore text.", /no Release-Mode/],
-  ["inside the attribution paragraph", `Bump\n\n${footer}\nRelease-Mode: fast`, /no Release-Mode/],
+  ["only mentioned mid-line (regression)", "Use Release-Mode: fast here.\n\nSee `Release-Mode: full` docs.", /no Release-Mode/],
+  ["indented", "Bump\n\n  Release-Mode: fast", /no Release-Mode/],
   ["unknown", "Bump\n\nRelease-Mode: quick", /unknown Release-Mode/],
   ["wrong case", "Bump\n\nRelease-Mode: Full", /unknown Release-Mode/],
   ["blank", "Bump\n\nRelease-Mode:", /unknown Release-Mode/],
-  ["contradictory", "Bump\n\nRelease-Mode: fast\nRelease-Mode: full", /both fast and full/],
+  ["contradictory (regression)", "Bump\n\nRelease-Mode: fast\n\nNotes\n\nRelease-Mode: full", /both fast and full/],
 ] as const) {
   test(`Release-Mode fails closed when ${kind}`, () => {
     assert.throws(() => declaredReleaseMode(message, "PR"), error);
