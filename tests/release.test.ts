@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  compareVersions, parsePackage, publicationIntent, publishedVersions, registryPlan, sha256, verifyArchive,
+  combinedReleaseMode, compareVersions, confirmPublished, declaredReleaseMode, dispatchReleaseMode, parsePackage,
+  publicationIntent, publishedVersions, registryPlan, sha256, sha512Integrity, verifyArchive,
 } from "../scripts/release.ts";
 
 const pkg = (version: string) => ({ name: "@companyhelm/cli", version });
@@ -84,6 +85,84 @@ test("transferred archives require exact digest, package identity, and version",
   assert.throws(() => verifyArchive(bytes, digest, pkg("1.0.1"), "1.0.0"), /version mismatch/);
 });
 
+const footer = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
+
+test("Release-Mode is read from the final trailer paragraph, after any attribution footer", () => {
+  assert.equal(declaredReleaseMode(`Bump to 1.0.1\n\n${footer}\n\nRelease-Mode: fast`, "PR"), "fast");
+  assert.equal(declaredReleaseMode("Bump\r\n\r\nRelease-Mode: full\r\n", "PR"), "full");
+  assert.equal(declaredReleaseMode("Bump\n\nCo-Authored-By: A <a@example.invalid>\nRelease-Mode: full", "PR"), "full");
+  assert.equal(declaredReleaseMode("Bump\n\nRelease-Mode: fast\nRelease-Mode: fast", "PR"), "fast");
+});
+
+for (const [kind, message, error] of [
+  ["missing", "Bump the version", /no Release-Mode/],
+  ["empty", "", /no Release-Mode/],
+  ["mentioned outside the trailers", "Use Release-Mode: fast here.\n\nMore text.", /no Release-Mode/],
+  ["inside the attribution paragraph", `Bump\n\n${footer}\nRelease-Mode: fast`, /no Release-Mode/],
+  ["unknown", "Bump\n\nRelease-Mode: quick", /unknown Release-Mode/],
+  ["wrong case", "Bump\n\nRelease-Mode: Full", /unknown Release-Mode/],
+  ["blank", "Bump\n\nRelease-Mode:", /unknown Release-Mode/],
+  ["contradictory", "Bump\n\nRelease-Mode: fast\nRelease-Mode: full", /both fast and full/],
+] as const) {
+  test(`Release-Mode fails closed when ${kind}`, () => {
+    assert.throws(() => declaredReleaseMode(message, "PR"), error);
+  });
+}
+
+test("unknown Release-Mode values are not echoed into workflow logs", () => {
+  assert.throws(() => declaredReleaseMode("Bump\n\nRelease-Mode: ::error::injected", "PR"), (error: Error) => {
+    assert.doesNotMatch(error.message, /injected/);
+    return true;
+  });
+});
+
+test("any full release commit selects full mode; there is no default", () => {
+  assert.equal(combinedReleaseMode(["fast", "fast"]), "fast");
+  assert.equal(combinedReleaseMode(["fast", "full", "fast"]), "full");
+  assert.throws(() => combinedReleaseMode([]), /No release-trigger/);
+  assert.equal(dispatchReleaseMode("fast"), "fast");
+  assert.equal(dispatchReleaseMode("full"), "full");
+  for (const value of [undefined, "", "FULL", " fast"]) assert.throws(() => dispatchReleaseMode(value), /release_mode input/);
+});
+
+const published = Buffer.from("published archive");
+const integrity = sha512Integrity(published);
+const tarballUrl = "https://registry.npmjs.org/@companyhelm/cli/-/cli-1.0.1.tgz";
+function registryStub(states: Array<"missing" | "ready" | "other" | "offsite">) {
+  let call = 0;
+  const requests: string[] = [];
+  const request = (async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    const state = states[Math.min(call, states.length - 1)];
+    if (url === tarballUrl) { call += 1; return new Response(published); }
+    if (state === "missing") {
+      if (url.endsWith("/1.0.1")) call += 1;
+      return new Response(null, { status: 404 });
+    }
+    const dist = { integrity: state === "other" ? sha512Integrity(Buffer.from("x")) : integrity,
+      tarball: state === "offsite" ? "https://example.invalid/cli.tgz" : tarballUrl };
+    if (url.endsWith("/1.0.1")) return Response.json({ name: "@companyhelm/cli", version: "1.0.1", dist });
+    return Response.json({ versions: { "1.0.1": { dist } } });
+  }) as typeof fetch;
+  return { request, requests };
+}
+
+test("publication is confirmed only when npm serves the exact bytes, retrying a bounded number of times", async () => {
+  const waits: number[] = [];
+  const wait = async (ms: number) => { waits.push(ms); };
+  const ready = registryStub(["missing", "missing", "ready"]);
+  await confirmPublished("1.0.1", integrity, ready.request, wait, 5, 7);
+  assert.deepEqual(waits, [7, 7]);
+  assert.ok(ready.requests.includes(tarballUrl));
+  waits.length = 0;
+  await assert.rejects(confirmPublished("1.0.1", integrity, registryStub(["missing"]).request, wait, 3, 7), /after 3 attempts/);
+  assert.deepEqual(waits, [7, 7]);
+  waits.length = 0;
+  await assert.rejects(confirmPublished("1.0.1", integrity, registryStub(["other"]).request, wait, 3, 7), /different bytes/);
+  await assert.rejects(confirmPublished("1.0.1", integrity, registryStub(["offsite"]).request, wait, 3, 7), /outside the registry/);
+  assert.deepEqual(waits, []);
+});
 
 test("release entry point resolves push/manual intent and fails closed before builds", () => {
   const directory = mkdtempSync(join(tmpdir(), "cli-release-"));
@@ -107,18 +186,51 @@ test("release entry point resolves push/manual intent and fails closed before bu
       env: { ...process.env, GITHUB_OUTPUT: "", BASE_SHA: before, GITHUB_REF: "refs/heads/main",
         GITHUB_EVENT_NAME: "push", GITHUB_EVENT_PATH: join(directory, "event.json"), ...overrides },
     });
+    const commit = (version: string, message: string) => {
+      writeFileSync(join(directory, "package.json"), JSON.stringify(pkg(version)));
+      execFileSync("git", ["add", "package.json"], { cwd: directory });
+      execFileSync("git", ["-c", "user.name=Release test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", message], { cwd: directory });
+    };
     const unchanged = run("resolve", { REJECT_REGISTRY: "1" });
     assert.equal(unchanged.status, 0, unchanged.stderr);
     assert.match(unchanged.stdout, /publish=false[\s\S]*reason=unchanged-version/);
-    assert.equal(run("validate").status, 0);
-    const existing = run("resolve", { GITHUB_EVENT_NAME: "workflow_dispatch" });
+    const unchangedPr = run("validate");
+    assert.equal(unchangedPr.status, 0, unchangedPr.stderr);
+    assert.match(unchangedPr.stdout, /release_mode=none/);
+    const undeclared = run("resolve", { GITHUB_EVENT_NAME: "workflow_dispatch", RELEASE_MODE: "", REJECT_REGISTRY: "1" });
+    assert.notEqual(undeclared.status, 0);
+    assert.match(undeclared.stderr, /release_mode input/);
+    const existing = run("resolve", { GITHUB_EVENT_NAME: "workflow_dispatch", RELEASE_MODE: "full" });
     assert.equal(existing.status, 0, existing.stderr);
-    assert.match(existing.stdout, /reason=already-published/);
-    writeFileSync(join(directory, "package.json"), JSON.stringify(pkg("1.0.1")));
+    assert.match(existing.stdout, /reason=already-published[\s\S]*release_mode=full/);
+
+    // A release commit without a trailer fails before any registry request.
+    commit("1.0.1", "Bump version");
+    const missing = run("resolve", { REJECT_REGISTRY: "1" });
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /Release commit [a-f0-9]{12} has no Release-Mode/);
+    const prEvent = (body: unknown) => {
+      const path = join(directory, "pr.json");
+      writeFileSync(path, JSON.stringify({ pull_request: { body } }));
+      return run("validate", { GITHUB_EVENT_PATH: path });
+    };
+    for (const body of [null, "Bump", "Bump\n\nRelease-Mode: fast\nRelease-Mode: full"]) {
+      assert.notEqual(prEvent(body).status, 0);
+    }
+    const declaredPr = prEvent("Bump\r\n\r\nRelease-Mode: full");
+    assert.equal(declaredPr.status, 0, declaredPr.stderr);
+    assert.match(declaredPr.stdout, /release_mode=full/);
+
+    execFileSync("git", ["reset", "--quiet", "--hard", before], { cwd: directory });
+    commit("1.0.0", "Unrelated change without a trailer");
+    commit("1.0.1", `Bump version\n\n${footer}\n\nRelease-Mode: fast`);
     const increased = run("resolve");
     assert.equal(increased.status, 0, increased.stderr);
-    assert.match(increased.stdout, /publish=true/);
-    assert.equal(run("validate").status, 0);
+    assert.match(increased.stdout, /publish=true[\s\S]*release_mode=fast/);
+    commit("1.0.2", "Bump again\n\nRelease-Mode: full");
+    const combined = run("resolve");
+    assert.equal(combined.status, 0, combined.stderr);
+    assert.match(combined.stdout, /publish=true[\s\S]*release_mode=full/);
     assert.notEqual(run("resolve", { REJECT_REGISTRY: "1" }).status, 0);
     assert.notEqual(run("resolve", { GITHUB_REF: "refs/heads/feature" }).status, 0);
     assert.notEqual(run("resolve", { GITHUB_EVENT_NAME: "pull_request" }).status, 0);
@@ -127,7 +239,7 @@ test("release entry point resolves push/manual intent and fails closed before bu
     assert.notEqual(run("resolve").status, 0);
     writeFileSync(join(directory, "event.json"), JSON.stringify({ before: "0".repeat(40) }));
     assert.notEqual(run("resolve").status, 0);
-    writeFileSync(join(directory, "package.json"), JSON.stringify(pkg("1.0.0")));
+    execFileSync("git", ["reset", "--quiet", "--hard", before], { cwd: directory });
     mkdirSync(join(directory, ".npm-packages"));
     writeFileSync(join(directory, ".npm-packages/companyhelm-cli-1.0.0.tgz"), "not a tar archive");
     const tampered = run("verify", { EXPECTED_SHA256: "0".repeat(64) });

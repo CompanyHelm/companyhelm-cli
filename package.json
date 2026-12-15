@@ -25,7 +25,8 @@
     "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.release.json",
     "check": "npm run lint && npm run typecheck",
-    "test": "npm run check && node --import tsx --test tests/*.test.ts"
+    "test": "npm run check && node --import tsx --test tests/*.test.ts",
+    "test:packed": "node -e \"if (!process.env.COMPANYHELM_PACKED_TARBALL) { console.error('Set COMPANYHELM_PACKED_TARBALL to the packed archive.'); process.exit(1); }\" && npm run test"
   },
   "dependencies": {
     "@mariozechner/pi-ai": "0.70.6",

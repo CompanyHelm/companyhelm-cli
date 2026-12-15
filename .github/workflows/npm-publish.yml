@@ -5,6 +5,12 @@ on:
     branches: [main]
     paths: [package.json]
   workflow_dispatch:
+    inputs:
+      release_mode:
+        # Free text without a default: a choice input would preselect a mode.
+        description: "Release mode: fast (publish after PR checks) or full (full suite on the packed archive first)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
+      release_mode: ${{ steps.plan.outputs.release_mode }}
     steps:
       - name: Check out reviewed revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -37,8 +44,10 @@ jobs:
         with:
           node-version: 22.19.0
 
-      - name: Resolve version and npm history
+      - name: Resolve version, Release-Mode, and npm history
         id: plan
+        env:
+          RELEASE_MODE: ${{ inputs.release_mode }}
         run: node scripts/release.ts resolve
 
   verify:
@@ -82,6 +91,12 @@ jobs:
       - name: Record archive integrity and release metadata
         id: record
         run: node --import tsx scripts/release.ts record
+
+      - name: Full release suite against the exact packed archive
+        if: needs.resolve.outputs.release_mode == 'full'
+        env:
+          COMPANYHELM_PACKED_TARBALL: ${{ steps.record.outputs.tarball }}
+        run: npm run test:packed
 
       - name: Upload immutable package and metadata
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -135,3 +150,7 @@ jobs:
         env:
           TARBALL: ${{ steps.archive.outputs.tarball }}
         run: npm publish "./${TARBALL}" --ignore-scripts --access public --provenance
+
+      - name: Confirm the exact version is downloadable from npm
+        if: steps.plan.outputs.publish == 'true'
+        run: node scripts/release.ts confirm
